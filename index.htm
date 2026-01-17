@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>ZENITH: CRATER</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; touch-action: none; user-select: none; }
+        #canvas-container { width: 100vw; height: 100vh; display: block; cursor: crosshair; }
+
+        /* UI OVERLAY */
+        #ui { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        #hud { position: absolute; top: 20px; left: 20px; color: white; text-shadow: 0 2px 4px rgba(0,0,0,0.8); pointer-events: auto; }
+        h1 { margin: 0; font-size: 24px; letter-spacing: 2px; }
+        p { margin: 5px 0; font-size: 14px; opacity: 0.9; }
+        .key { display: inline-block; background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); border-radius: 4px; padding: 2px 6px; font-size: 12px; }
+
+        #tool-bar { margin-top: 10px; display: flex; gap: 10px; }
+        .tool { opacity: 0.5; padding: 5px 10px; background: #000; border: 1px solid #555; border-radius: 20px; transition: 0.2s; }
+        .tool.active { opacity: 1; border-color: #0ff; background: #004444; box-shadow: 0 0 10px #0ff; }
+        
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #0ff; font-size: 20px; font-weight: bold; text-shadow: 0 0 10px #0ff; transition: opacity 0.5s; }
+        
+        #crosshair { position: absolute; top: 50%; left: 50%; width: 20px; height: 20px; border: 2px solid rgba(255,255,255,0.5); border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; mix-blend-mode: difference; transition: 0.1s; }
+        #crosshair.active { transform: translate(-50%, -50%) scale(0.5); border-color: #ff0; background: #ff0; }
+
+        /* Mobile Controls */
+        .stick-zone { position: absolute; bottom: 60px; width: 140px; height: 140px; pointer-events: auto; display: none; }
+        @media (hover: none) and (pointer: coarse) { .stick-zone { display: block; } #hud { font-size: 12px; } }
+        #stick-l { left: 20px; } #stick-r { right: 20px; }
+        .stick-base { width: 100%; height: 100%; border: 2px dashed rgba(255,255,255,0.2); border-radius: 50%; position: relative; }
+        .stick-knob { position: absolute; top: 50%; left: 50%; width: 50px; height: 50px; background: rgba(255,255,255,0.2); border-radius: 50%; transform: translate(-50%, -50%); backdrop-filter: blur(4px); }
+    </style>
+    
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+
+<div id="loading">CARVING CRATER...</div>
+<div id="canvas-container"></div>
+<div id="crosshair"></div>
+
+<div id="ui">
+    <div id="hud">
+        <h1>ZENITH: CRATER</h1>
+        <p><span class="key">WASD</span> Move | <span class="key">SHIFT</span> Sprint</p>
+        <div id="tool-bar">
+            <div class="tool" id="t1">[1] SHAPER</div>
+            <div class="tool" id="t2">[2] ORB</div>
+            <div class="tool active" id="t3">[3] PAINT</div>
+        </div>
+        <p id="time-display">Time: 12:00</p>
+    </div>
+    <div id="stick-l" class="stick-zone"><div class="stick-base"><div id="knob-l" class="stick-knob"></div></div></div>
+    <div id="stick-r" class="stick-zone"><div class="stick-base"><div id="knob-r" class="stick-knob"></div></div></div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+
+// --- CONFIG ---
+const WORLD_SIZE = 512;
+const CHUNK_RES = 128;
+const CRATER_RADIUS = 200; // Radius of flat area
+const WALL_STEEPNESS = 0.08; 
+const WATER_LEVEL = 3.5;
+const GRAVITY = 0.6;
+const MOVE_SPEED = 8.0;
+const JUMP_FORCE = 12.0;
+
+const ASSETS = {
+    Fox: 'https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Fox/glTF-Binary/Fox.glb',
+    Duck: 'https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/Duck/glTF-Binary/Duck.glb'
+};
+
+// --- STATE ---
+let scene, camera, renderer, raycaster;
+let terrainMesh, trees, sunLight, paintMesh;
+let mixers = []; 
+let foxes = [];
+let orbs = [];
+let paintIdx = 0;
+const MAX_PAINT = 2000;
+let clock = new THREE.Clock();
+let timeOfDay = 1.57;
+let activeTool = 3; // 1=Terra, 2=Orb, 3=Paint
+
+let player = { pos: new THREE.Vector3(0, 50, 0), vel: new THREE.Vector3(), yaw: 0, pitch: 0, grounded: false };
+const input = { w:0, a:0, s:0, d:0, sp:0, sh:0, click:0, lx:0, ly:0, rx:0, ry:0 };
+
+// --- NOISE ---
+function noise(x, z) {
+    return Math.sin(x*0.02)*Math.cos(z*0.02)*12 + 
+           Math.sin(x*0.05 + z*0.05)*6 + 
+           Math.cos(x*0.1)*2;
+}
+
+function getHeight(x, z) {
+    // 1. Base Noise
+    let h = noise(x, z) + 10;
+
+    // 2. Crater Walls Logic
+    const dist = Math.sqrt(x*x + z*z);
+    if(dist > CRATER_RADIUS) {
+        // Exponential growth upwards
+        const d = dist - CRATER_RADIUS;
+        h += (d * d) * WALL_STEEPNESS;
+    }
+
+    // 3. Dynamic Terrain Modification Override
+    if(terrainMesh) {
+        const half = WORLD_SIZE/2;
+        const ix = Math.floor(((x + half) / WORLD_SIZE) * CHUNK_RES);
+        const iz = Math.floor(((z + half) / WORLD_SIZE) * CHUNK_RES);
+        if(ix >= 0 && ix < CHUNK_RES && iz >= 0 && iz < CHUNK_RES) {
+            // We only read from the mesh if we are reasonably close to center to avoid edge cases
+            // Ideally we mix procedural + delta, but for this simpler engine we read mesh
+            const idx = (iz * CHUNK_RES + ix) * 3 + 1;
+            // Return mesh height if available, but ensure wall logic is respected during generation
+            return terrainMesh.geometry.attributes.position.array[idx];
+        }
+    }
+    return h;
+}
+
+// Used during initial generation
+function getProceduralHeight(x, z) {
+    let h = noise(x, z) + 10;
+    const dist = Math.sqrt(x*x + z*z);
+    if(dist > CRATER_RADIUS) {
+        const d = dist - CRATER_RADIUS;
+        h += (d * d) * WALL_STEEPNESS;
+    }
+    return h;
+}
+
+// --- INIT ---
+function init() {
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87CEEB);
+    scene.fog = new THREE.FogExp2(0x87CEEB, 0.003);
+    
+    camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+    raycaster = new THREE.Raycaster();
+    
+    renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+    // Lights
+    const ambient = new THREE.AmbientLight(0x404040);
+    scene.add(ambient);
+    
+    sunLight = new THREE.DirectionalLight(0xffdfba, 1.5);
+    sunLight.position.set(100, 200, 100);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.width = 2048;
+    sunLight.shadow.mapSize.height = 2048;
+    sunLight.shadow.camera.top = 150;
+    sunLight.shadow.camera.bottom = -150;
+    sunLight.shadow.camera.left = -150;
+    sunLight.shadow.camera.right = 150;
+    scene.add(sunLight);
+
+    // Environment
+    generateTerrain();
+    generateTrees();
+    initPaintSystem();
+    loadAssets();
+    setupInputs();
+    
+    animate();
+}
+
+function generateTerrain() {
+    const geo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, CHUNK_RES-1, CHUNK_RES-1);
+    geo.rotateX(-Math.PI / 2);
+    
+    const pos = geo.attributes.position.array;
+    const colors = [];
+    
+    for(let i=0; i<pos.length; i+=3) {
+        const h = getProceduralHeight(pos[i], pos[i+2]);
+        pos[i+1] = h;
+        
+        const c = new THREE.Color();
+        // Coloring based on slope/height
+        if(h > 40) c.setHex(0x333333); // High walls are rock
+        else if(h < 4) c.setHex(0xe0cda6); // Sand
+        else if(h < 25) c.setHex(0x2d5a27); // Grass
+        else c.setHex(0x5a5a5a); // Rock
+        
+        colors.push(c.r, c.g, c.b);
+    }
+    
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, flatShading: true });
+    terrainMesh = new THREE.Mesh(geo, mat);
+    terrainMesh.receiveShadow = true;
+    scene.add(terrainMesh);
+
+    // Water
+    const water = new THREE.Mesh(
+        new THREE.CircleGeometry(CRATER_RADIUS + 20, 32),
+        new THREE.MeshStandardMaterial({ color: 0x00aaff, transparent: true, opacity: 0.5, roughness: 0.1 })
+    );
+    water.rotation.x = -Math.PI/2;
+    water.position.y = WATER_LEVEL;
+    scene.add(water);
+}
+
+function generateTrees() {
+    const treeGeo = new THREE.ConeGeometry(1.5, 6, 6);
+    const treeMat = new THREE.MeshStandardMaterial({ color: 0x1a3300, flatShading: true, roughness: 0.9 });
+    trees = new THREE.InstancedMesh(treeGeo, treeMat, 800);
+    trees.castShadow = true;
+    trees.receiveShadow = true;
+    
+    const dummy = new THREE.Object3D();
+    let count = 0;
+    for(let i=0; i<2000; i++) {
+        if(count >= 800) break;
+        const r = Math.sqrt(Math.random()) * CRATER_RADIUS * 0.95; // Stay within crater
+        const theta = Math.random() * Math.PI * 2;
+        const x = r * Math.cos(theta);
+        const z = r * Math.sin(theta);
+        
+        const y = getHeight(x, z);
+        
+        // Trees only on land and not on steep walls
+        if(y > 5 && y < 30) {
+            dummy.position.set(x, y+3, z);
+            dummy.scale.setScalar(0.8 + Math.random()*0.8);
+            dummy.rotation.y = Math.random() * Math.PI;
+            dummy.updateMatrix();
+            trees.setMatrixAt(count++, dummy.matrix);
+        }
+    }
+    scene.add(trees);
+}
+
+function initPaintSystem() {
+    const geo = new THREE.CircleGeometry(0.3, 8);
+    const mat = new THREE.MeshBasicMaterial({ color: 0xffff00, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1 });
+    paintMesh = new THREE.InstancedMesh(geo, mat, MAX_PAINT);
+    paintMesh.frustumCulled = false;
+    
+    // Initialize all scales to 0 (hidden)
+    const dummy = new THREE.Object3D();
+    dummy.scale.set(0,0,0);
+    dummy.updateMatrix();
+    for(let i=0; i<MAX_PAINT; i++) paintMesh.setMatrixAt(i, dummy.matrix);
+    
+    scene.add(paintMesh);
+}
+
+function loadAssets() {
+    const loader = new GLTFLoader();
+
+    // Foxes
+    loader.load(ASSETS.Fox, (gltf) => {
+        const model = gltf.scene;
+        const clip = gltf.animations[2]; // Run
+
+        for(let i=0; i<50; i++) {
+            const fox = SkeletonUtils.clone(model);
+            let x, z, y;
+            // Spawn inside crater on land
+            do {
+                const r = Math.random() * CRATER_RADIUS * 0.8;
+                const theta = Math.random() * Math.PI * 2;
+                x = r * Math.cos(theta);
+                z = r * Math.sin(theta);
+                y = getHeight(x, z);
+            } while(y < WATER_LEVEL + 1);
+
+            fox.position.set(x, y, z);
+            fox.scale.set(0.025, 0.025, 0.025);
+            fox.traverse(c => { if(c.isMesh) c.castShadow = true; });
+            
+            const angle = Math.random() * Math.PI * 2;
+            const speed = 4 + Math.random() * 3;
+            fox.userData = { vel: new THREE.Vector3(Math.cos(angle)*speed, 0, Math.sin(angle)*speed) };
+
+            scene.add(fox);
+            foxes.push(fox);
+
+            const mixer = new THREE.AnimationMixer(fox);
+            const action = mixer.clipAction(clip);
+            action.timeScale = speed / 4;
+            action.play();
+            mixers.push(mixer);
+        }
+        document.getElementById('loading').style.display = 'none';
+    });
+
+    // Duck
+    loader.load(ASSETS.Duck, (gltf) => {
+        const duck = gltf.scene;
+        duck.position.set(10, getHeight(10, 10), 10);
+        duck.scale.set(2, 2, 2);
+        scene.add(duck);
+    });
+}
+
+function setupInputs() {
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth/window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+    document.addEventListener('keydown', e => {
+        setKey(e.code, 1);
+        if(e.key === '1') setTool(1);
+        if(e.key === '2') setTool(2);
+        if(e.key === '3') setTool(3);
+        if(e.code === 'KeyF') spawnOrb();
+    });
+    document.addEventListener('keyup', e => setKey(e.code, 0));
+    document.addEventListener('mousedown', () => input.click = 1);
+    document.addEventListener('mouseup', () => input.click = 0);
+    
+    document.getElementById('canvas-container').addEventListener('click', () => document.body.requestPointerLock());
+    
+    document.addEventListener('mousemove', e => {
+        if(document.pointerLockElement){
+            player.yaw -= e.movementX*0.002;
+            player.pitch -= e.movementY*0.002;
+            player.pitch = Math.max(-1.5, Math.min(1.5, player.pitch));
+        }
+    });
+
+    const bind = (id, kId, ox, oy) => {
+        const z = document.getElementById(id);
+        const k = document.getElementById(kId);
+        let tid=null;
+        z.addEventListener('touchstart',e=>{e.preventDefault(); tid=e.changedTouches[0].identifier; mv(e.changedTouches[0])});
+        z.addEventListener('touchmove',e=>{e.preventDefault(); for(let t of e.changedTouches)if(t.identifier===tid)mv(t)});
+        z.addEventListener('touchend',e=>{k.style.transform='translate(-50%,-50%)'; input[ox]=0; input[oy]=0;});
+        function mv(t){
+            const r=z.getBoundingClientRect();
+            let dx=t.clientX-(r.left+70), dy=t.clientY-(r.top+70);
+            const d=Math.min(50, Math.sqrt(dx*dx+dy*dy));
+            const a=Math.atan2(dy,dx);
+            input[ox]=(Math.cos(a)*d)/50; input[oy]=(Math.sin(a)*d)/50;
+            k.style.transform=`translate(calc(-50% + ${Math.cos(a)*d}px),calc(-50% + ${Math.sin(a)*d}px))`;
+        }
+    };
+    bind('stick-l','knob-l','lx','ly');
+    bind('stick-r','knob-r','rx','ry');
+    
+    // Touch tool switching
+    document.getElementById('t1').onclick = () => setTool(1);
+    document.getElementById('t2').onclick = () => setTool(2);
+    document.getElementById('t3').onclick = () => setTool(3);
+}
+
+function setTool(t) {
+    activeTool = t;
+    document.querySelectorAll('.tool').forEach(el => el.classList.remove('active'));
+    document.getElementById('t'+t).classList.add('active');
+}
+
+function setKey(c, v) {
+    if(c==='KeyW')input.w=v; if(c==='KeyA')input.a=v; if(c==='KeyS')input.s=v; if(c==='KeyD')input.d=v;
+    if(c==='ShiftLeft')input.sh=v; if(c==='Space')input.sp=v;
+}
+
+// --- TOOLS ---
+function performToolAction() {
+    if(activeTool === 2) {
+        // Orb is click-to-fire only, handled by keydown for F, but let's allow click too
+        if(input.click === 1) { input.click = 0; spawnOrb(); }
+        return;
+    }
+
+    // Raycast for paint and terraform
+    raycaster.setFromCamera(new THREE.Vector2(0,0), camera);
+    const intersects = raycaster.intersectObjects([terrainMesh, trees], true); // Allow hitting trees
+
+    if(intersects.length > 0) {
+        const hit = intersects[0];
+        
+        if(activeTool === 1) {
+            // Terraform (Only terrain)
+            if(hit.object === terrainMesh) performTerraform(hit.point, input.sh ? -1 : 1);
+        }
+        else if(activeTool === 3) {
+            // Paint (Any surface)
+            paintSurface(hit);
+        }
+    }
+}
+
+function paintSurface(hit) {
+    const dummy = new THREE.Object3D();
+    dummy.position.copy(hit.point);
+    dummy.position.addScaledVector(hit.face.normal, 0.05); // Offset to avoid z-fight
+    dummy.lookAt(hit.point.clone().add(hit.face.normal));
+    dummy.rotation.z = Math.random() * Math.PI * 2; // Random variation
+    dummy.scale.set(1,1,1); // Reveal
+    dummy.updateMatrix();
+
+    paintMesh.setMatrixAt(paintIdx, dummy.matrix);
+    paintMesh.instanceMatrix.needsUpdate = true;
+    
+    paintIdx = (paintIdx + 1) % MAX_PAINT;
+}
+
+function performTerraform(pt, amount) {
+    const positions = terrainMesh.geometry.attributes.position.array;
+    const colors = terrainMesh.geometry.attributes.color.array;
+    const r2 = 10 * 10;
+
+    for(let i=0; i<positions.length; i+=3) {
+        const dx = positions[i] - pt.x;
+        const dz = positions[i+2] - pt.z;
+        const dSq = dx*dx + dz*dz;
+        
+        if(dSq < r2) {
+            const factor = (1 - dSq/r2) * 0.5; // Slower speed
+            positions[i+1] += amount * factor;
+            
+            // Recolor
+            const h = positions[i+1];
+            const c = new THREE.Color();
+            if(h > 40) c.setHex(0x333333);
+            else if(h < 4) c.setHex(0xe0cda6);
+            else if(h < 25) c.setHex(0x2d5a27);
+            else c.setHex(0x5a5a5a);
+            
+            colors[i] = c.r; colors[i+1] = c.g; colors[i+2] = c.b;
+        }
+    }
+    terrainMesh.geometry.attributes.position.needsUpdate = true;
+    terrainMesh.geometry.attributes.color.needsUpdate = true;
+    terrainMesh.geometry.computeVertexNormals();
+}
+
+function spawnOrb() {
+    const geo = new THREE.SphereGeometry(0.5, 16, 16);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xff00ff, emissive: 0xaa00aa, emissiveIntensity: 0.5 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.copy(camera.position).add(camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(2));
+    const vel = camera.getWorldDirection(new THREE.Vector3()).multiplyScalar(25);
+    scene.add(mesh);
+    orbs.push({ mesh, vel, life: 300 });
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    const dt = Math.min(clock.getDelta(), 0.1);
+
+    // 0. Handle Tool Action (Continuous if click held)
+    if(input.click) performToolAction();
+
+    // 1. Day/Night Cycle
+    const sunHeight = Math.sin(timeOfDay);
+    const timeSpeed = sunHeight > -0.2 ? 0.05 : 0.3; 
+    timeOfDay += dt * timeSpeed;
+    
+    const sunY = Math.sin(timeOfDay) * 200;
+    const sunX = Math.cos(timeOfDay) * 200;
+    sunLight.position.set(sunX, sunY, 100);
+    
+    const sky = new THREE.Color();
+    if(sunY > 0) sky.setHSL(0.6, 0.5, Math.max(0.05, sunY/300));
+    else sky.setHSL(0.7, 0.8, 0.02);
+    scene.background = sky;
+    scene.fog.color = sky;
+
+    // 2. Foxes (AI)
+    mixers.forEach(m => m.update(dt));
+    foxes.forEach(f => {
+        f.position.addScaledVector(f.userData.vel, dt);
+        
+        // Terrain/Wall Check
+        let h = getHeight(f.position.x, f.position.z);
+        // Turn around if hitting water or steep wall (height > 35)
+        if(h < WATER_LEVEL + 0.5 || h > 35) {
+            f.userData.vel.multiplyScalar(-1);
+            f.userData.vel.applyAxisAngle(new THREE.Vector3(0,1,0), 1.0);
+            f.position.addScaledVector(f.userData.vel, dt * 5); 
+        }
+
+        f.position.y = THREE.MathUtils.lerp(f.position.y, h, 0.1);
+        f.lookAt(f.position.clone().add(f.userData.vel));
+    });
+
+    // 3. Orbs
+    for(let i=orbs.length-1; i>=0; i--) {
+        const o = orbs[i];
+        o.vel.y -= GRAVITY;
+        o.mesh.position.addScaledVector(o.vel, dt);
+        const h = getHeight(o.mesh.position.x, o.mesh.position.z);
+        if(o.mesh.position.y < h + 0.5) {
+            o.mesh.position.y = h + 0.5;
+            o.vel.y *= -0.6;
+            o.vel.multiplyScalar(0.9);
+        }
+        o.life--;
+        if(o.life <= 0) { scene.remove(o.mesh); orbs.splice(i,1); }
+    }
+
+    // 4. Player
+    player.yaw -= input.rx*0.04;
+    player.pitch -= input.ry*0.04;
+    
+    const fwd = (input.w - input.s) - input.ly;
+    const strafe = (input.a - input.d) + input.lx; 
+    const isSprinting = input.sh;
+    const run = isSprinting ? 1.8 : 1.0;
+
+    const targetFov = isSprinting ? 95 : 75;
+    camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, 0.1);
+    camera.updateProjectionMatrix();
+
+    const dir = new THREE.Vector3(Math.sin(player.yaw), 0, Math.cos(player.yaw));
+    const side = new THREE.Vector3(Math.sin(player.yaw+Math.PI/2), 0, Math.cos(player.yaw+Math.PI/2));
+    
+    player.vel.addScaledVector(dir, fwd * MOVE_SPEED * run * dt * 5);
+    player.vel.addScaledVector(side, strafe * MOVE_SPEED * run * dt * 5);
+    player.vel.x *= 0.9;
+    player.vel.z *= 0.9;
+    player.vel.y -= GRAVITY;
+    
+    player.pos.add(player.vel.clone().multiplyScalar(dt * 10));
+    
+    const ph = getHeight(player.pos.x, player.pos.z);
+    if(player.pos.y < ph + 2.5) {
+        player.pos.y = ph + 2.5;
+        player.vel.y = Math.max(0, player.vel.y);
+        player.grounded = true;
+        if(input.sp) {
+            player.vel.y = JUMP_FORCE;
+            player.grounded = false;
+        }
+    }
+
+    camera.position.copy(player.pos);
+    camera.lookAt(
+        player.pos.x + Math.sin(player.yaw)*Math.cos(player.pitch),
+        player.pos.y + Math.sin(player.pitch),
+        player.pos.z + Math.cos(player.yaw)*Math.cos(player.pitch)
+    );
+
+    renderer.render(scene, camera);
+}
+
+init();
+</script>
+</body>
+</html>
